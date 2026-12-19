@@ -5,7 +5,7 @@ namespace DirectoristAppToolkit\Helper;
 defined( 'ABSPATH' ) || exit;
 
 class Apple_Purchase_Verifier {
-    public function verify( array $payment, array $context, $user_id ) {
+    public function verify( array $payment, $user_id ) {
         $jws = isset( $payment['signed_transaction_info'] ) ? trim( (string) $payment['signed_transaction_info'] ) : '';
 
         if ( '' === $jws ) {
@@ -20,21 +20,16 @@ class Apple_Purchase_Verifier {
         }
 
         $bundle_id   = (string) App_Settings::get_setting( 'app_iap_apple_bundle_id', '' );
-        $environment = $test_mode ? 'Sandbox' : 'Production';
-        if ( $test_mode && 'Xcode' === ( $decoded['environment'] ?? '' ) ) {
-            $environment = 'Xcode';
-        }
+        // Xcode transactions are accepted only in local Test Mode.
+        $is_xcode    = $test_mode && 'Xcode' === ( $decoded['environment'] ?? '' );
+        $environment = $is_xcode ? 'Xcode' : ( $test_mode ? 'Sandbox' : 'Production' );
         $account     = In_App_Purchase::get_account_token( $user_id );
-        $price_nanos = isset( $decoded['price'] ) ? (int) $decoded['price'] * 1000000 : -1;
 
         $checks = [
             [ ! empty( $bundle_id ) && hash_equals( $bundle_id, (string) ( $decoded['bundleId'] ?? '' ) ), __( 'The Apple transaction bundle ID does not match this app.', 'directorist-app-toolkit' ) ],
-            [ hash_equals( (string) $context['product_id'], (string) ( $decoded['productId'] ?? '' ) ), __( 'The Apple transaction product does not match this plan.', 'directorist-app-toolkit' ) ],
             [ hash_equals( $environment, (string) ( $decoded['environment'] ?? '' ) ), __( 'The Apple transaction environment does not match Test Mode.', 'directorist-app-toolkit' ) ],
             [ hash_equals( $account, strtolower( (string) ( $decoded['appAccountToken'] ?? '' ) ) ), __( 'The Apple transaction is not assigned to the current user.', 'directorist-app-toolkit' ) ],
             [ empty( $decoded['revocationDate'] ), __( 'The Apple transaction has been revoked.', 'directorist-app-toolkit' ) ],
-            [ In_App_Purchase::amounts_match( $context['expected_amount'], $price_nanos ), __( 'The amount paid through Apple does not match the plan price.', 'directorist-app-toolkit' ) ],
-            [ hash_equals( strtoupper( (string) $context['currency'] ), strtoupper( (string) ( $decoded['currency'] ?? '' ) ) ), __( 'The Apple transaction currency does not match the plan currency.', 'directorist-app-toolkit' ) ],
         ];
 
         foreach ( $checks as $check ) {
@@ -43,15 +38,33 @@ class Apple_Purchase_Verifier {
             }
         }
 
-        if ( empty( $decoded['transactionId'] ) ) {
+        $transaction_id = $decoded['transactionId'] ?? '';
+        $transaction_id = is_string( $transaction_id ) || is_int( $transaction_id ) ? trim( (string) $transaction_id ) : '';
+        if ( '' === $transaction_id ) {
             return new \WP_Error( 'directorist_app_iap_apple_transaction_missing', __( 'The Apple transaction ID is missing.', 'directorist-app-toolkit' ), [ 'status' => 422 ] );
+        }
+
+        if ( $is_xcode ) {
+            $amount   = null;
+            $currency = null;
+        } else {
+            $price    = $decoded['price'] ?? null;
+            $currency = $decoded['currency'] ?? null;
+
+            if ( ! is_int( $price ) || $price < 0 || ! is_string( $currency ) || ! preg_match( '/^[A-Z]{3}$/D', $currency ) ) {
+                return $this->error( __( 'The Apple transaction price or currency is missing or invalid.', 'directorist-app-toolkit' ) );
+            }
+
+            // Apple signs the transaction price in thousandths of the currency unit.
+            $amount = sprintf( '%d.%03d', intdiv( $price, 1000 ), $price % 1000 );
         }
 
         return [
             'platform'       => 'apple',
-            'transaction_id' => (string) $decoded['transactionId'],
-            'amount'         => (string) $context['expected_amount'],
-            'currency'       => strtoupper( (string) $decoded['currency'] ),
+            'transaction_id' => $transaction_id,
+            'product_id'     => (string) ( $decoded['productId'] ?? '' ),
+            'amount'         => $amount,
+            'currency'       => $currency,
             'environment'    => $environment,
         ];
     }
@@ -118,19 +131,11 @@ class Apple_Purchase_Verifier {
     }
 
     private function verify_xcode_transaction( array $parts, string $signature, string $certificate, array $payload, bool $test_mode ) {
-        if ( ! $test_mode || 'local' !== wp_get_environment_type() || ! defined( 'DIRECTORIST_APP_TOOLKIT_XCODE_CERT_SHA256' ) ) {
-            return $this->error( __( 'Xcode transactions require a local site with Test Mode and a trusted test certificate.', 'directorist-app-toolkit' ) );
+        if ( ! $test_mode || 'local' !== wp_get_environment_type() ) {
+            return $this->error( __( 'Xcode transactions require a local site with Test Mode enabled.', 'directorist-app-toolkit' ) );
         }
 
-        $expected   = strtolower( trim( (string) DIRECTORIST_APP_TOOLKIT_XCODE_CERT_SHA256 ) );
-        $actual     = openssl_x509_fingerprint( $certificate, 'sha256' );
-        $validity   = openssl_x509_parse( $certificate );
-        $now        = time();
-        if ( ! is_string( $actual ) || ! hash_equals( $expected, $actual )
-            || ! is_array( $validity ) || $now < (int) $validity['validFrom_time_t'] || $now > (int) $validity['validTo_time_t'] ) {
-            return $this->error( __( 'The Xcode signing certificate is not trusted or has expired.', 'directorist-app-toolkit' ) );
-        }
-
+        // Xcode StoreKit transactions are accepted only on local sites in Test Mode.
         return $this->verify_signature( $parts, $signature, $certificate, $payload );
     }
 

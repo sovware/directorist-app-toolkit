@@ -270,14 +270,23 @@ class App_Settings {
                         'type'        => 'text',
                         'default'     => '',
                         'placeholder' => __( 'Enter the Firebase project ID', 'directorist-app-toolkit' ),
-                        'description' => __( 'The Firebase project identifier used to build Firestore notification routes for the app.', 'directorist-app-toolkit' ),
+                        'description' => __( 'Use the Project ID for the Firebase project connected to the mobile app.', 'directorist-app-toolkit' ),
+                        'help'        => [
+                            'text' => __( 'This identifies your Firebase project. Open Firebase Console, select your project, and go to Project settings → General. Copy the Project ID and paste it here.', 'directorist-app-toolkit' ),
+                            'url'  => 'https://firebase.google.com/docs/projects/learn-more#find-project-id',
+                        ],
                     ],
-                    'app_firebase_authorization_key' => [
-                        'label'       => __( 'Authorization Key', 'directorist-app-toolkit' ),
-                        'type'        => 'text',
+                    'app_firebase_service_account_json' => [
+                        'label'       => __( 'Firebase Service Account JSON', 'directorist-app-toolkit' ),
+                        'type'        => 'secret_json',
                         'default'     => '',
-                        'placeholder' => __( 'Enter the Firebase authorization key', 'directorist-app-toolkit' ),
-                        'description' => __( 'The Firebase authorization key used by app notification services when server-side authorization is enabled.', 'directorist-app-toolkit' ),
+                        'placeholder' => __( 'Paste the Firebase service account JSON', 'directorist-app-toolkit' ),
+                        'description' => __( 'WordPress uses this credential to send push notifications through Firebase Cloud Messaging.', 'directorist-app-toolkit' ),
+                        'help'        => [
+                            'text' => __( 'In the same Firebase project, go to Project settings → Service accounts. Click Generate new private key and confirm. Open the downloaded JSON file and paste its full contents into this field, then save. Keep the file private.', 'directorist-app-toolkit' ),
+                            'url'  => 'https://firebase.google.com/docs/admin/setup#initialize-sdk-non-google',
+                        ],
+                        'rest_exclude' => true,
                     ],
                 ],
             ],
@@ -286,6 +295,13 @@ class App_Settings {
                 'description' => __( 'Manage remaining app-specific links and utility settings.', 'directorist-app-toolkit' ),
                 'option_key'  => 'directorist_app_toolkit_other_settings',
                 'fields'      => [
+                    'app_notify_admin_online_orders' => [
+                        'label'        => __( 'Notify admins when an online payment order is placed', 'directorist-app-toolkit' ),
+                        'type'         => 'checkbox',
+                        'default'      => false,
+                        'description'  => __( 'Bank Transfer orders always alert admins. Enable this to also alert admins when buyers start orders using online payment methods such as Stripe.', 'directorist-app-toolkit' ),
+                        'rest_exclude' => true,
+                    ],
                     'app_support_link' => [
                         'label'       => __( 'Support Link', 'directorist-app-toolkit' ),
                         'type'        => 'url',
@@ -360,7 +376,7 @@ class App_Settings {
                         'label'       => __( 'Test Mode', 'directorist-app-toolkit' ),
                         'type'        => 'checkbox',
                         'default'     => false,
-                        'description' => __( 'Accept StoreKit Sandbox transactions. Disable this on production sites.', 'directorist-app-toolkit' ),
+                        'description' => __( 'Accept StoreKit Xcode test transactions. Disable this on production sites.', 'directorist-app-toolkit' ),
                     ],
                     'app_iap_apple_bundle_id' => [
                         'label'       => __( 'Bundle ID', 'directorist-app-toolkit' ),
@@ -420,11 +436,12 @@ class App_Settings {
     /**
      * Get all settings for a single tab.
      *
-     * @param string $tab_key Tab key.
+     * @param string $tab_key         Tab key.
+     * @param bool   $include_secrets Whether to load server credentials.
      *
      * @return array
      */
-    public static function get_tab_values( $tab_key ) {
+    public static function get_tab_values( $tab_key, $include_secrets = true ) {
         $tab = self::get_tab( $tab_key );
 
         if ( empty( $tab ) ) {
@@ -437,7 +454,7 @@ class App_Settings {
         $values        = [];
 
         foreach ( $tab['fields'] as $field_key => $field ) {
-            if ( self::is_section_field( $field ) ) {
+            if ( self::is_section_field( $field ) || ( ! $include_secrets && 'secret_json' === ( $field['type'] ?? '' ) ) ) {
                 continue;
             }
 
@@ -493,6 +510,10 @@ class App_Settings {
         $field = self::get_field( $field_key );
         $value = self::get_setting( $field_key, $default );
 
+        if ( ! empty( $field['type'] ) && 'secret_json' === $field['type'] ) {
+            return null;
+        }
+
         if ( empty( $field ) || empty( $field['type'] ) || 'json' !== $field['type'] ) {
             return $value;
         }
@@ -528,6 +549,14 @@ class App_Settings {
                 $value = wp_unslash( $value );
             }
 
+            if ( 'secret_json' === ( $field['type'] ?? '' ) && '' === trim( (string) $value ) ) {
+                $stored = get_option( $tab['option_key'], [] );
+                if ( isset( $stored[ $field_key ] ) ) {
+                    $sanitized[ $field_key ] = $stored[ $field_key ];
+                }
+                continue;
+            }
+
             $sanitized[ $field_key ] = self::sanitize_field_value( $value, $field );
         }
 
@@ -552,7 +581,7 @@ class App_Settings {
         $errors = [];
 
         foreach ( $tab['fields'] as $field_key => $field ) {
-            if ( self::is_section_field( $field ) || empty( $field['type'] ) || 'json' !== $field['type'] ) {
+            if ( self::is_section_field( $field ) || empty( $field['type'] ) || ! in_array( $field['type'], [ 'json', 'secret_json' ], true ) ) {
                 continue;
             }
 
@@ -577,6 +606,11 @@ class App_Settings {
                     isset( $field['label'] ) ? $field['label'] : $field_key,
                     json_last_error_msg()
                 );
+                continue;
+            }
+
+            if ( 'secret_json' === $field['type'] && ! function_exists( 'openssl_encrypt' ) ) {
+                $errors[ $field_key ] = __( 'Secure storage for Firebase credentials is unavailable on this server.', 'directorist-app-toolkit' );
             }
         }
 
@@ -667,6 +701,10 @@ class App_Settings {
             return self::normalize_checkbox_value( $value );
         }
 
+        if ( 'secret_json' === $type ) {
+            return self::decrypt_secret( $value );
+        }
+
         return $value;
     }
 
@@ -691,6 +729,9 @@ class App_Settings {
 
             case 'json':
                 return sanitize_textarea_field( trim( (string) $value ) );
+
+            case 'secret_json':
+                return self::encrypt_secret( trim( (string) $value ) );
 
             case 'checkbox':
                 return self::normalize_checkbox_value( $value );
@@ -718,6 +759,60 @@ class App_Settings {
             default:
                 return sanitize_text_field( (string) $value );
         }
+    }
+
+    /**
+     * Encrypt a private JSON setting before saving it.
+     *
+     * @param string $value Plaintext JSON.
+     * @return string
+     */
+    protected static function encrypt_secret( $value ) {
+        if ( '' === $value || ! function_exists( 'openssl_encrypt' ) ) {
+            return '';
+        }
+
+        try {
+            $nonce = random_bytes( 12 );
+        } catch ( \Throwable $exception ) {
+            return '';
+        }
+
+        $tag  = '';
+        $data = openssl_encrypt(
+            $value,
+            'aes-256-gcm',
+            hash( 'sha256', wp_salt( 'auth' ), true ),
+            OPENSSL_RAW_DATA,
+            $nonce,
+            $tag
+        );
+
+        return false === $data ? '' : base64_encode( $nonce . $tag . $data );
+    }
+
+    /**
+     * Decrypt a private JSON setting after loading it for server use.
+     *
+     * @param string $value Encrypted setting value.
+     * @return string
+     */
+    protected static function decrypt_secret( $value ) {
+        $payload = base64_decode( (string) $value, true );
+        if ( false === $payload || strlen( $payload ) <= 28 || ! function_exists( 'openssl_decrypt' ) ) {
+            return '';
+        }
+
+        $plain = openssl_decrypt(
+            substr( $payload, 28 ),
+            'aes-256-gcm',
+            hash( 'sha256', wp_salt( 'auth' ), true ),
+            OPENSSL_RAW_DATA,
+            substr( $payload, 0, 12 ),
+            substr( $payload, 12, 16 )
+        );
+
+        return false === $plain ? '' : $plain;
     }
 
     /**
